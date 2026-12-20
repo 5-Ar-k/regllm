@@ -1,0 +1,117 @@
+import json
+
+import pytest
+
+from regllm.errors import SchemaError
+from regllm.schema import (
+    Provision,
+    Record,
+    make_record_id,
+    read_provisions,
+    read_records,
+    text_hash,
+    write_jsonl,
+)
+from tests.conftest import make_provision
+
+
+def make_record(provision: Provision, **overrides) -> Record:
+    data = dict(
+        id="qa-1",
+        task="qa",
+        messages=[
+            {"role": "system", "content": "Be accurate."},
+            {"role": "user", "content": "What does it require?"},
+        ],
+        reference="It requires a record of each transaction.",
+        citations=[provision.citation],
+        provenance={provision.citation: provision.content_hash},
+    )
+    data.update(overrides)
+    return Record(**data)
+
+
+def test_provision_round_trip(tmp_path, provision):
+    path = tmp_path / "p.jsonl"
+    assert write_jsonl(path, [provision]) == 1
+    assert read_provisions(path) == [provision]
+
+
+def test_record_round_trip(tmp_path, provision):
+    record = make_record(provision, difficulty=2, metadata={"jurisdiction": "US"})
+    path = tmp_path / "r.jsonl"
+    write_jsonl(path, [record])
+    loaded = read_records(path)
+    assert loaded == [record]
+    assert loaded[0].prompt == "What does it require?"
+
+
+def test_hash_ignores_whitespace_layout():
+    assert text_hash("a  shall\nb") == text_hash("a shall b")
+    assert text_hash("a shall b").startswith("sha256:")
+    assert text_hash("a shall b") != text_hash("a shall not b")
+
+
+def test_record_requires_citation(provision):
+    with pytest.raises(SchemaError, match="cite at least one"):
+        make_record(provision, citations=[], provenance={}).validate()
+
+
+def test_record_requires_provenance_for_each_citation(provision):
+    with pytest.raises(SchemaError, match="provenance"):
+        make_record(provision, provenance={}).validate()
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("task", "essay"),
+        ("split", "dev"),
+        ("generator", "gpt"),
+        ("generator", "llm:"),
+        ("difficulty", 9),
+        ("reference", "  "),
+        ("messages", [{"role": "assistant", "content": "hi"}]),
+    ],
+)
+def test_record_rejects_bad_fields(provision, field, value):
+    with pytest.raises(SchemaError):
+        make_record(provision, **{field: value}).validate()
+
+
+def test_llm_generator_name_accepted(provision):
+    make_record(provision, generator="llm:some-model").validate()
+
+
+def test_provision_needs_text_or_ref():
+    with pytest.raises(SchemaError, match="text or text_ref"):
+        make_provision(text=None).validate()
+    make_provision(text=None, text_ref="body.txt").validate()
+
+
+def test_provision_rejects_bad_jurisdiction():
+    with pytest.raises(SchemaError, match="jurisdiction"):
+        make_provision(jurisdiction="us").validate()
+
+
+def test_unknown_fields_rejected(provision):
+    data = provision.to_dict() | {"extra": 1}
+    with pytest.raises(SchemaError, match="unknown field"):
+        Provision.from_dict(data)
+
+
+def test_invalid_jsonl_reports_line(tmp_path):
+    path = tmp_path / "bad.jsonl"
+    path.write_text('{"id": 1}\nnot json\n')
+    with pytest.raises(SchemaError):
+        read_records(path)
+    path.write_text(json.dumps({"x": 1}) + "\n")
+    with pytest.raises(SchemaError, match="record 1"):
+        read_records(path)
+
+
+def test_record_id_is_deterministic():
+    a = make_record_id("qa", ["B", "A"], "prompt")
+    assert a == make_record_id("qa", ["A", "B"], "prompt")
+    assert a != make_record_id("qa", ["A"], "prompt")
+    assert a.startswith("qa-")

@@ -1,0 +1,32 @@
+{
+  "titles": [
+    {
+      "number": 12,
+      "name": "Banks and Banking",
+      "latest_amended_on": "2026-12-17",
+      "latest_issue_date": "2026-12-17",
+      "up_to_date_as_of": "2026-12-17",
+      "reserved": false
+    },
+    {
+      "number": 17,
+      "name": "Commodity and Securities Exchanges",
+      "latest_amended_on": "2026-12-09",
+      "latest_issue_date": "2026-12-16",
+      "up_to_date_as_of": "2026-12-17",
+      "reserved": false
+    },
+    {
+      "number": 31,
+      "name": "Money and Finance: Treasury",
+      "latest_amended_on": "2026-11-06",
+      "latest_issue_date": "2026-11-06",
+      "up_to_date_as_of": "2026-12-17",
+      "reserved": false
+    }
+  ],
+  "meta": {
+    "date": "2026-12-17",
+    "import_in_progress": false
+  }
+}

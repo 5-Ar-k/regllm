@@ -1,0 +1,133 @@
+"""Read provisions from a local directory.
+
+Supported files (searched recursively, in sorted order):
+
+* ``*.md`` / ``*.txt`` with a YAML front-matter block holding the provision
+  metadata; the body is the provision text.
+* ``*.json`` holding one provision object or a list of them.
+* ``*.jsonl`` with one provision object per line.
+
+In JSON input a provision may give ``text_ref`` instead of ``text``; it is
+resolved relative to the file that references it and must stay inside the
+source directory. Fields missing from a file can be supplied through
+``defaults`` (for example ``{"jurisdiction": "US"}``).
+"""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Iterator, Mapping
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+from regllm.errors import SchemaError, SourceError
+from regllm.schema import Provision
+
+TEXT_SUFFIXES = (".md", ".txt")
+JSON_SUFFIXES = (".json", ".jsonl")
+IGNORED_NAMES = {"README.md", "readme.md", "README.txt"}
+
+
+class LocalTextAdapter:
+    """Reads plain-text, markdown or JSON provisions from a directory."""
+
+    name = "local"
+
+    def __init__(self, root: str | Path, defaults: Mapping[str, Any] | None = None) -> None:
+        self.root = Path(root)
+        self.defaults = dict(defaults or {})
+
+    def provisions(self) -> Iterator[Provision]:
+        if not self.root.is_dir():
+            raise SourceError(f"source directory not found: {self.root}")
+        files = [
+            p
+            for p in sorted(self.root.rglob("*"))
+            if p.is_file() and p.name not in IGNORED_NAMES and not p.name.startswith(".")
+        ]
+        # Parse JSON first so files used as text_ref targets are not read as
+        # provisions in their own right.
+        parsed: dict[Path, list[Provision]] = {}
+        referenced: set[Path] = set()
+        for path in files:
+            if path.suffix.lower() in JSON_SUFFIXES:
+                parsed[path] = list(self._from_json_file(path, referenced))
+        seen: dict[str, Path] = {}
+        for path in files:
+            suffix = path.suffix.lower()
+            if suffix in TEXT_SUFFIXES and path.resolve() not in referenced:
+                items = [self._from_text_file(path)]
+            elif path in parsed:
+                items = parsed[path]
+            else:
+                continue
+            for prov in items:
+                if prov.provision_id in seen:
+                    raise SourceError(
+                        f"duplicate provision_id {prov.provision_id!r} in {path} "
+                        f"(first seen in {seen[prov.provision_id]})"
+                    )
+                seen[prov.provision_id] = path
+                yield prov
+
+    # ------------------------------------------------------------------ helpers
+
+    def _build(
+        self, data: dict[str, Any], path: Path, referenced: set[Path] | None = None
+    ) -> Provision:
+        merged = {**self.defaults, **data}
+        if merged.get("retrieved_at") is not None:
+            merged["retrieved_at"] = str(merged["retrieved_at"])
+        if not merged.get("text") and merged.get("text_ref"):
+            target = self._resolve_ref(merged["text_ref"], path)
+            merged["text"] = target.read_text(encoding="utf-8").strip()
+            if referenced is not None:
+                referenced.add(target)
+        try:
+            return Provision.from_dict(merged)
+        except SchemaError as exc:
+            raise SourceError(f"{path}: {exc}") from exc
+
+    def _resolve_ref(self, ref: str, path: Path) -> Path:
+        target = (path.parent / ref).resolve()
+        if not target.is_relative_to(self.root.resolve()):
+            raise SourceError(f"{path}: text_ref {ref!r} points outside {self.root}")
+        if not target.is_file():
+            raise SourceError(f"{path}: text_ref {ref!r} not found")
+        return target
+
+    def _from_text_file(self, path: Path) -> Provision:
+        raw = path.read_text(encoding="utf-8")
+        meta: dict[str, Any] = {}
+        body = raw
+        if raw.startswith("---"):
+            parts = raw.split("\n---", 1)
+            if len(parts) != 2:
+                raise SourceError(f"{path}: front matter starts with '---' but is never closed")
+            try:
+                loaded = yaml.safe_load(parts[0][3:]) or {}
+            except yaml.YAMLError as exc:
+                raise SourceError(f"{path}: invalid YAML front matter: {exc}") from exc
+            if not isinstance(loaded, dict):
+                raise SourceError(f"{path}: front matter must be a mapping")
+            meta = loaded
+            body = parts[1].split("\n", 1)[1] if "\n" in parts[1] else ""
+        meta["text"] = body.strip()
+        return self._build(meta, path)
+
+    def _from_json_file(self, path: Path, referenced: set[Path]) -> Iterator[Provision]:
+        text = path.read_text(encoding="utf-8")
+        try:
+            if path.suffix.lower() == ".jsonl":
+                rows = [json.loads(line) for line in text.splitlines() if line.strip()]
+            else:
+                loaded = json.loads(text)
+                rows = loaded if isinstance(loaded, list) else [loaded]
+        except json.JSONDecodeError as exc:
+            raise SourceError(f"{path}: invalid JSON ({exc.msg})") from exc
+        for row in rows:
+            if not isinstance(row, dict):
+                raise SourceError(f"{path}: each provision must be a JSON object")
+            yield self._build(row, path, referenced)

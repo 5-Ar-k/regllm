@@ -1,0 +1,114 @@
+import json
+
+import pytest
+
+from regllm.errors import SourceError
+from regllm.sources import LocalTextAdapter, SourceAdapter
+
+FRONT = """---
+jurisdiction: US
+regulator: SEC
+instrument: 17 CFR Part 240
+provision_id: {pid}
+title: Example
+source_url: https://www.ecfr.gov/current/title-17
+source_licence: Public domain
+---
+{body}
+"""
+
+
+def test_local_adapter_is_a_source_adapter(tmp_path):
+    assert isinstance(LocalTextAdapter(tmp_path), SourceAdapter)
+
+
+def test_reads_examples_corpus(examples_dir):
+    provs = list(LocalTextAdapter(examples_dir).provisions())
+    assert len(provs) >= 5
+    ids = {p.provision_id for p in provs}
+    assert "17 CFR 240.10b-5" in ids
+    for p in provs:
+        assert p.jurisdiction == "US"
+        assert p.source_url.startswith("https://www.ecfr.gov/")
+        assert p.text and "---" not in p.text
+
+
+def test_reads_markdown_json_and_jsonl(tmp_path):
+    (tmp_path / "a.md").write_text(FRONT.format(pid="X 1", body="A firm shall file."))
+    base = json.loads(
+        json.dumps(
+            {
+                "jurisdiction": "US",
+                "regulator": "SEC",
+                "instrument": "I",
+                "title": "T",
+                "source_url": "https://www.ecfr.gov/x",
+                "source_licence": "Public domain",
+            }
+        )
+    )
+    (tmp_path / "b.json").write_text(
+        json.dumps([base | {"provision_id": "X 2", "text": "A firm must report."}])
+    )
+    (tmp_path / "c.jsonl").write_text(
+        json.dumps(base | {"provision_id": "X 3", "text_ref": "body.txt"}) + "\n"
+    )
+    (tmp_path / "body.txt").write_text("A firm may not delay.")
+    provs = {p.provision_id: p for p in LocalTextAdapter(tmp_path).provisions()}
+    assert set(provs) == {"X 1", "X 2", "X 3"}
+    assert provs["X 1"].text == "A firm shall file."
+    assert provs["X 3"].text == "A firm may not delay."
+    assert provs["X 3"].text_ref == "body.txt"
+
+
+def test_defaults_fill_missing_metadata(tmp_path):
+    (tmp_path / "a.txt").write_text("---\nprovision_id: X 1\ntitle: T\n---\nA firm shall file.\n")
+    adapter = LocalTextAdapter(
+        tmp_path,
+        defaults={
+            "jurisdiction": "US",
+            "regulator": "SEC",
+            "instrument": "I",
+            "source_url": "https://www.ecfr.gov/x",
+            "source_licence": "Public domain",
+        },
+    )
+    (prov,) = adapter.provisions()
+    assert prov.regulator == "SEC"
+
+
+def test_missing_metadata_is_an_error(tmp_path):
+    (tmp_path / "a.md").write_text("A firm shall file.\n")
+    with pytest.raises(SourceError, match="a.md"):
+        list(LocalTextAdapter(tmp_path).provisions())
+
+
+def test_duplicate_ids_rejected(tmp_path):
+    (tmp_path / "a.md").write_text(FRONT.format(pid="X 1", body="A shall b."))
+    (tmp_path / "b.md").write_text(FRONT.format(pid="X 1", body="C shall d."))
+    with pytest.raises(SourceError, match="duplicate"):
+        list(LocalTextAdapter(tmp_path).provisions())
+
+
+def test_text_ref_cannot_escape_root(tmp_path):
+    root = tmp_path / "src"
+    root.mkdir()
+    (tmp_path / "secret.txt").write_text("outside")
+    row = {
+        "jurisdiction": "US",
+        "regulator": "R",
+        "instrument": "I",
+        "title": "T",
+        "provision_id": "X",
+        "source_url": "u",
+        "source_licence": "l",
+        "text_ref": "../secret.txt",
+    }
+    (root / "p.json").write_text(json.dumps(row))
+    with pytest.raises(SourceError, match="outside"):
+        list(LocalTextAdapter(root).provisions())
+
+
+def test_missing_directory(tmp_path):
+    with pytest.raises(SourceError, match="not found"):
+        list(LocalTextAdapter(tmp_path / "nope").provisions())

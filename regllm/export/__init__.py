@@ -1,0 +1,63 @@
+"""Export regllm records to the files each fine-tuning service expects.
+
+Usage::
+
+    from regllm.export import export
+    export(records, "trl-grpo", "out/trl-grpo", split="all")
+
+See ``docs/integrations.md`` for the services, their status and the steps
+after export.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from regllm.export import azure, bedrock, chat, vertex, warehouse
+from regllm.export.base import EXPORT_SPLITS, ExportContext, ExportError, Target
+from regllm.schema import Record
+
+_ALL: list[Target] = [
+    *azure.TARGETS,
+    *bedrock.TARGETS,
+    *vertex.TARGETS,
+    *chat.TARGETS,
+    *warehouse.TARGETS,
+]
+
+#: Canonical target name -> target.
+TARGETS: dict[str, Target] = {t.name: t for t in _ALL}
+#: Alias -> canonical target name.
+ALIASES: dict[str, str] = {a: t.name for t in _ALL for a in t.aliases}
+
+
+def get_target(name: str) -> Target:
+    key = ALIASES.get(name, name)
+    if key not in TARGETS:
+        known = ", ".join(sorted([*TARGETS, *ALIASES]))
+        raise ExportError(f"unknown export target {name!r}; choose one of: {known}")
+    return TARGETS[key]
+
+
+def export(
+    records: list[Record],
+    target: str,
+    out_dir: str | Path,
+    split: str = "all",
+    ignore_limits: bool = False,
+) -> ExportContext:
+    """Write ``records`` for ``target`` into ``out_dir``; returns the export context."""
+    if split not in EXPORT_SPLITS:
+        raise ExportError(f"split must be one of {EXPORT_SPLITS}, got {split!r}")
+    if not records:
+        raise ExportError("no records to export")
+    spec = get_target(target)
+    ctx = ExportContext(
+        records=list(records), out_dir=Path(out_dir), split=split, ignore_limits=ignore_limits
+    )
+    ctx.out_dir.mkdir(parents=True, exist_ok=True)
+    spec.write(ctx)
+    return ctx
+
+
+__all__ = ["ALIASES", "TARGETS", "ExportContext", "ExportError", "Target", "export", "get_target"]

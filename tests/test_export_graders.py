@@ -1,0 +1,214 @@
+"""Parity: every generated grader scores exactly like regllm.graders.grade."""
+
+import importlib
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+from regllm.export import export
+from regllm.export.grader_files import (
+    mlflow_scorer_source,
+    openai_python_grader_source,
+    trl_reward_source,
+    vertex_cloud_run_source,
+    vertex_evaluate_source,
+)
+from regllm.export.preference import reverse_verdict
+from regllm.export.scoring_source import load_module, scoring_core_source
+from regllm.graders import grade
+from regllm.pipeline import build
+from regllm.sources import LocalTextAdapter
+
+
+@pytest.fixture(scope="module")
+def records():
+    root = Path(__file__).resolve().parent.parent / "examples" / "corpus"
+    return build([LocalTextAdapter(root)]).records
+
+
+def answers(record):
+    """A spread of answers: perfect, empty, wrong verdict, citation only, partial."""
+    out = [
+        record.reference,
+        "",
+        record.citations[0],
+        record.reference[: len(record.reference) // 2],
+        "Yes. " + record.reference,
+        "I am not sure.",
+    ]
+    flipped = reverse_verdict(record.reference)
+    if flipped:
+        out.append(flipped)
+    return out
+
+
+def cases(records):
+    for r in records:
+        for a in answers(r):
+            yield r, a, grade(r, a)
+
+
+def test_core_source_is_standard_library_only():
+    src = scoring_core_source()
+    imports = {
+        line.split()[1] for line in src.splitlines() if line.startswith(("import ", "from "))
+    }
+    assert imports <= {"__future__", "re", "dataclasses"}
+    assert "regllm" not in imports
+
+
+def test_core_parity(records):
+    core = load_module(scoring_core_source())
+    for r, a, expected in cases(records):
+        assert core.score(r.task, r.reference, r.citations, a) == expected.to_dict()
+
+
+def test_openai_python_grader_parity(records):
+    mod = load_module(openai_python_grader_source())
+    for r, a, expected in cases(records):
+        item = {"reference": r.reference, "citations": r.citations, "task": r.task}
+        assert mod.grade({"output_text": a}, item) == expected.score
+
+
+def test_rft_grader_json_reads_exported_rows(records, tmp_path):
+    export(records, "azure-foundry-rft", tmp_path)
+    mod = load_module(json.loads((tmp_path / "grader.json").read_text())["source"])
+    by_id = {r.id: r for r in records}
+    for line in (tmp_path / "train.jsonl").read_text().splitlines():
+        item = json.loads(line)
+        r = by_id[item["regllm_id"]]
+        assert mod.grade({"output_text": r.reference}, item) == grade(r, r.reference).score
+
+
+def test_trl_reward_parity(records):
+    mod = load_module(trl_reward_source())
+    rs, ans = zip(*[(r, a) for r, a, _ in cases(records)], strict=True)
+    kwargs = {
+        "reference": [r.reference for r in rs],
+        "citations": [r.citations for r in rs],
+        "task": [r.task for r in rs],
+        "prompts": [r.messages for r in rs],
+    }
+    expected = [grade(r, a).score for r, a in zip(rs, ans, strict=True)]
+    assert mod.regllm_reward(list(ans), **kwargs) == expected
+    conversational = [[{"role": "assistant", "content": a}] for a in ans]
+    assert mod.regllm_reward(conversational, **kwargs) == expected
+
+
+def test_mlflow_scorer_parity_without_mlflow(records):
+    assert importlib.util.find_spec("mlflow") is None
+    mod = load_module(mlflow_scorer_source())
+    for r, a, expected in cases(records):
+        exp = {"reference": r.reference, "citations": r.citations, "task": r.task}
+        assert mod.regllm_score(outputs=a, expectations=exp) == expected.score
+        assert mod.regllm_score(outputs={"response": a}, expectations=exp) == expected.score
+
+
+def test_vertex_rewards_parity(records):
+    ev = load_module(vertex_evaluate_source())
+    run = load_module(vertex_cloud_run_source(), "regllm_cloud_run")
+    for r, a, expected in cases(records):
+        example = {
+            "contents": [],
+            "references": {
+                "reference": r.reference,
+                "citations": json.dumps(r.citations),
+                "task": r.task,
+            },
+        }
+        response = {"role": "model", "parts": [{"text": a}]}
+        assert ev.evaluate(example, response) == expected.score
+        assert run.reward_for({"example": example, "response": response}) == {
+            "reward": expected.score
+        }
+
+
+@pytest.fixture
+def lambda_dir(records, tmp_path, monkeypatch):
+    export(records, "bedrock-rft", tmp_path, ignore_limits=True)
+    path = tmp_path / "lambda_grader"
+    monkeypatch.syspath_prepend(str(path))
+    yield path
+    for name in ("regllm_scoring", "handler", "rlaif_handler"):
+        sys.modules.pop(name, None)
+
+
+def bedrock_event(pairs):
+    event = []
+    for i, (r, a) in enumerate(pairs):
+        event.append(
+            {
+                "id": f"s{i}",
+                "messages": [*r.messages, {"role": "assistant", "content": a}],
+                "metadata": {
+                    "reference_answer": {
+                        "reference": r.reference,
+                        "citations": r.citations,
+                        "task": r.task,
+                    },
+                    "domain": "financial_regulation",
+                    "task_id": r.id,
+                },
+            }
+        )
+    return event
+
+
+def test_bedrock_lambda_parity(records, lambda_dir):
+    handler = importlib.import_module("handler")
+    pairs = [(r, a) for r, a, _ in cases(records)]
+    out = handler.lambda_handler(bedrock_event(pairs), None)
+    assert len(out) == len(pairs)
+    for i, ((r, a), res) in enumerate(zip(pairs, out, strict=True)):
+        expected = grade(r, a)
+        assert res["id"] == f"s{i}"
+        assert res["aggregate_reward_score"] == expected.score
+        metrics = {m["name"]: m for m in res["metrics_list"]}
+        assert metrics["citation"]["value"] == expected.citation
+        assert {m["type"] for m in res["metrics_list"]} <= {"Reward", "Metric"}
+        assert ("verdict" in metrics) == (expected.verdict is not None)
+
+
+def test_bedrock_lambda_converse_content(records, lambda_dir):
+    handler = importlib.import_module("handler")
+    r = records[0]
+    event = bedrock_event([(r, "x")])
+    event[0]["messages"][-1]["content"] = [{"text": r.reference}]
+    (res,) = handler.lambda_handler(event)
+    assert res["aggregate_reward_score"] == grade(r, r.reference).score
+
+
+class FakeBedrock:
+    def __init__(self, reply):
+        self.reply = reply
+        self.calls = []
+
+    def converse(self, **kwargs):
+        self.calls.append(kwargs)
+        return {"output": {"message": {"role": "assistant", "content": [{"text": self.reply}]}}}
+
+
+def test_bedrock_rlaif_with_fake_client(records, lambda_dir, monkeypatch):
+    monkeypatch.setenv("JUDGE_MODEL_ID", "judge-model")
+    rlaif = importlib.import_module("rlaif_handler")
+    r = records[0]
+    client = FakeBedrock('Here: {"score": 0.7, "reason": "close"}')
+    (res,) = rlaif.lambda_handler(bedrock_event([(r, r.reference)]), None, client=client)
+    assert res["aggregate_reward_score"] == 0.7
+    metrics = {m["name"]: m["value"] for m in res["metrics_list"]}
+    assert metrics["regllm_score"] == grade(r, r.reference).score
+    assert metrics["judge_parse_failed"] == 0.0
+    call = client.calls[0]
+    assert call["modelId"] == "judge-model"
+    assert r.reference in call["messages"][0]["content"][0]["text"]
+
+    bad = FakeBedrock("no json here")
+    (res,) = rlaif.lambda_handler(bedrock_event([(r, "")]), None, client=bad)
+    assert res["aggregate_reward_score"] == grade(r, "").score
+    assert {m["name"]: m["value"] for m in res["metrics_list"]}["judge_parse_failed"] == 1.0
+
+    high = FakeBedrock('{"score": 7}')
+    (res,) = rlaif.lambda_handler(bedrock_event([(r, "")]), None, client=high)
+    assert res["aggregate_reward_score"] == 1.0

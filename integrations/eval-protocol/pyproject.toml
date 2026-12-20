@@ -1,0 +1,31 @@
+[project]
+name = "regllm-eval-protocol"
+version = "0.1.0"
+description = "Community Eval Protocol evaluator for regllm records, scored by regllm's graders."
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.10"
+authors = [{ name = "Esploro Group" }]
+dependencies = [
+    "regllm @ git+https://github.com/esploro-group/regllm",
+]
+
+[project.optional-dependencies]
+eval-protocol = ["eval-protocol"]
+
+[project.urls]
+Repository = "https://github.com/esploro-group/regllm"
+
+[build-system]
+requires = ["hatchling>=1.26"]
+build-backend = "hatchling.build"
+
+[tool.hatch.metadata]
+allow-direct-references = true
+
+[tool.hatch.build.targets.wheel]
+packages = ["regllm_eval_protocol"]
+
+# Inside a checkout of this repository, uv installs regllm from the checkout.
+[tool.uv.sources]
+regllm = { path = "../..", editable = true }

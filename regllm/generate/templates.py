@@ -1,0 +1,264 @@
+"""Deterministic, no-LLM record generation.
+
+Every record is built only from the provision's own sentences: the reference
+answer quotes or restates source text and names the citation, so it can be
+checked against the source without a model. Nothing here calls a network
+service, and the same input always produces the same output.
+
+Templates
+---------
+``requirement_qa``   "What does <citation> require?" answered with the
+                     provision's obligation sentences (task ``qa``).
+``definition``       "Under <citation>, what does <term> mean?" answered with
+                     the defining sentence (task ``definition``).
+``compliance_check`` "Does <citation> say the following?" with a Yes item (the
+                     verbatim obligation) and a No item (the same sentence with
+                     its obligation flipped), each referencing the cited
+                     sentence (task ``compliance_check``).
+``comparison``       "Compare what <A> and <B> require" for neighbouring
+                     provisions in the same instrument (task ``comparison``).
+
+The question wording is English. For provisions in another language (Arabic,
+Portuguese, Japanese) the English obligation and definition patterns do not
+apply, so ``definition`` and ``compliance_check`` produce nothing and
+``requirement_qa`` / ``comparison`` quote the provision's first sentences.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass
+
+from regllm.schema import Provision, Record, make_record_id
+from regllm.text import (
+    find_definitions,
+    negate_obligation,
+    obligation_sentences,
+    split_sentences,
+)
+
+TEMPLATE_VERSION = 1
+
+SYSTEM_PROMPT = (
+    "You are a financial regulation assistant. Answer only from the cited provision, "
+    "quote the operative text where it matters, and always name the citation."
+)
+
+ALL_TEMPLATES = ("requirement_qa", "definition", "compliance_check", "comparison")
+
+
+@dataclass(frozen=True)
+class TemplateConfig:
+    """Options for deterministic generation.
+
+    ``include_context`` puts the provision text in the user prompt (open-book);
+    set it to ``False`` for closed-book items. ``max_items_per_template`` bounds
+    how many definition and compliance-check items one provision can produce.
+    """
+
+    templates: Sequence[str] = ALL_TEMPLATES
+    include_context: bool = True
+    max_items_per_template: int = 3
+
+
+def _label(p: Provision) -> str:
+    return f"{p.citation} ({p.title})"
+
+
+def _context_block(p: Provision) -> str:
+    return f"Provision text ({p.citation}, {p.instrument}):\n{p.text}"
+
+
+def _quote(text: str) -> str:
+    return f"“{text}”"
+
+
+class TemplateGenerator:
+    """Turns provisions into records using fixed templates only."""
+
+    def __init__(self, config: TemplateConfig | None = None) -> None:
+        self.config = config or TemplateConfig()
+        unknown = set(self.config.templates) - set(ALL_TEMPLATES)
+        if unknown:
+            raise ValueError(
+                f"unknown template(s): {', '.join(sorted(unknown))}; "
+                f"choose from {', '.join(ALL_TEMPLATES)}"
+            )
+
+    # ---------------------------------------------------------------- public
+
+    def generate(self, provisions: Iterable[Provision]) -> list[Record]:
+        provs = list(provisions)
+        records: list[Record] = []
+        for prov in provs:
+            if "requirement_qa" in self.config.templates:
+                records.extend(self.requirement_qa(prov))
+            if "definition" in self.config.templates:
+                records.extend(self.definitions(prov))
+            if "compliance_check" in self.config.templates:
+                records.extend(self.compliance_checks(prov))
+        if "comparison" in self.config.templates:
+            for a, b in _neighbour_pairs(provs):
+                records.extend(self.comparison(a, b))
+        return _dedupe(records)
+
+    # ------------------------------------------------------------- templates
+
+    def requirement_qa(self, p: Provision) -> list[Record]:
+        obligations = obligation_sentences(p.text or "", p.language)
+        if obligations:
+            verb, ask = "requires the following", "require"
+            body = obligations
+        else:
+            # Not every provision states an obligation; describe what it says.
+            verb, ask = "provides as follows", "provide"
+            body = split_sentences(p.text or "")[:3]
+        if not body:
+            return []
+        question = f"What does {_label(p)} {ask}?"
+        lines = "\n".join(f"- {_quote(s)}" for s in body)
+        reference = f"{p.citation} {verb}:\n{lines}"
+        return [self._record(p, "qa", "requirement_qa", question, reference, difficulty=2)]
+
+    def definitions(self, p: Provision) -> list[Record]:
+        out = []
+        for d in find_definitions(p.text or "", p.language)[: self.config.max_items_per_template]:
+            question = f"Under {p.citation}, what does the term “{d.term}” mean?"
+            reference = f"{p.citation} defines it as follows: {_quote(d.sentence)}"
+            out.append(
+                self._record(
+                    p,
+                    "definition",
+                    "definition",
+                    question,
+                    reference,
+                    difficulty=1,
+                    extra={"term": d.term},
+                )
+            )
+        return out
+
+    def compliance_checks(self, p: Provision) -> list[Record]:
+        out = []
+        limit = self.config.max_items_per_template
+        for sentence in obligation_sentences(p.text or "", p.language)[:limit]:
+            flipped = negate_obligation(sentence)
+            items = [("yes", sentence)]
+            if flipped and flipped != sentence:
+                items.append(("no", flipped))
+            for label, statement in items:
+                question = (
+                    f"Does {_label(p)} contain the following requirement? Answer Yes or No, "
+                    f"then quote the text of {p.citation} that supports your answer.\n\n"
+                    f"Statement: {_quote(statement)}"
+                )
+                if label == "yes":
+                    reference = f"Yes. {p.citation} states: {_quote(sentence)}"
+                else:
+                    reference = (
+                        f"No. The statement reverses the requirement. "
+                        f"{p.citation} states: {_quote(sentence)}"
+                    )
+                out.append(
+                    self._record(
+                        p,
+                        "compliance_check",
+                        "compliance_check",
+                        question,
+                        reference,
+                        difficulty=2,
+                        extra={"expected": label},
+                    )
+                )
+        return out
+
+    def comparison(self, a: Provision, b: Provision) -> list[Record]:
+        a_body = obligation_sentences(a.text or "", a.language) or split_sentences(a.text or "")[:2]
+        b_body = obligation_sentences(b.text or "", b.language) or split_sentences(b.text or "")[:2]
+        if not a_body or not b_body:
+            return []
+        question = f"Compare what {_label(a)} and {_label(b)} require."
+        reference = (
+            f"{a.citation} ({a.title}):\n"
+            + "\n".join(f"- {_quote(s)}" for s in a_body)
+            + f"\n\n{b.citation} ({b.title}):\n"
+            + "\n".join(f"- {_quote(s)}" for s in b_body)
+        )
+        user = question
+        if self.config.include_context:
+            user = f"{_context_block(a)}\n\n{_context_block(b)}\n\n{question}"
+        return [self._make([a, b], "comparison", "comparison", user, reference, difficulty=3)]
+
+    # --------------------------------------------------------------- helpers
+
+    def _record(
+        self,
+        p: Provision,
+        task: str,
+        template: str,
+        question: str,
+        reference: str,
+        difficulty: int,
+        extra: dict | None = None,
+    ) -> Record:
+        user = f"{_context_block(p)}\n\n{question}" if self.config.include_context else question
+        return self._make([p], task, template, user, reference, difficulty, extra)
+
+    def _make(
+        self,
+        provs: list[Provision],
+        task: str,
+        template: str,
+        user: str,
+        reference: str,
+        difficulty: int,
+        extra: dict | None = None,
+    ) -> Record:
+        citations = [p.citation for p in provs]
+        metadata = {
+            "template": template,
+            "template_version": TEMPLATE_VERSION,
+            "jurisdiction": provs[0].jurisdiction,
+            "regulator": provs[0].regulator,
+            "instrument": provs[0].instrument,
+            "context": "open_book" if self.config.include_context else "closed_book",
+            "source_urls": [p.source_url for p in provs],
+            **(extra or {}),
+        }
+        record = Record(
+            id=make_record_id(task, citations, user + "\n" + reference),
+            task=task,
+            messages=[
+                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "user", "content": user},
+            ],
+            reference=reference,
+            citations=citations,
+            provenance={p.citation: p.content_hash for p in provs},
+            generator="template",
+            difficulty=difficulty,
+            metadata=metadata,
+        )
+        record.validate()
+        return record
+
+
+def _neighbour_pairs(provs: list[Provision]) -> list[tuple[Provision, Provision]]:
+    """Adjacent provisions (in source order) that share an instrument."""
+    by_instrument: dict[tuple[str, str], list[Provision]] = {}
+    for p in provs:
+        by_instrument.setdefault((p.jurisdiction, p.instrument), []).append(p)
+    pairs = []
+    for group in by_instrument.values():
+        pairs.extend(zip(group, group[1:], strict=False))
+    return pairs
+
+
+def _dedupe(records: list[Record]) -> list[Record]:
+    seen: set[str] = set()
+    out = []
+    for r in records:
+        if r.id not in seen:
+            seen.add(r.id)
+            out.append(r)
+    return out

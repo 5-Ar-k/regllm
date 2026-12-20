@@ -1,0 +1,125 @@
+# Changelog
+
+All notable changes to this project are recorded here.
+
+## [Unreleased]
+
+### Added
+
+- Canonical schema (`regllm/schema.py`): `Provision` and `Record`, with
+  citations and per-citation provenance hashes on every record, plus JSONL
+  read and write helpers.
+- Source-adapter protocol (`regllm/sources/base.py`) and `LocalTextAdapter`
+  for markdown/text files with YAML front matter, JSON and JSONL.
+- Deterministic, no-LLM template generation: requirement Q&A, definitions,
+  yes/no compliance checks and comparisons, all built from the provision's own
+  sentences.
+- Optional LLM scenario enrichment through `litellm` (`llm` extra), off by
+  default.
+- Heuristic checks (schema, known citations, provenance, placeholders, length,
+  grounding) that filter generated records.
+- `regllm build`, `regllm validate` and `regllm stats` commands that exit
+  non-zero on empty or fully rejected output.
+- Example corpus of short US federal regulation provisions (public domain).
+- CI with uv on Python 3.10 to 3.13: ruff, pytest and an end-to-end build.
+- `regllm export RECORDS --to TARGET -o DIR [--split train|eval|all]` with
+  targets for Azure AI Foundry (SFT, DPO, RFT with a `python` grader and a
+  `score_model` rubric), AWS Bedrock (RFT with a reward Lambda and an optional
+  RLAIF judge Lambda, Nova Converse SFT/DPO, prompt/completion SFT), Vertex AI
+  Gemini (SFT, preference, RLFT reward function and Cloud Run service), TRL
+  (SFT, DPO, GRPO `reward.py`), Together AI, Nebius Token Factory,
+  Axolotl/Unsloth, Snowflake Cortex and an MLflow scorer. Each export writes a
+  `README.md` with the upload and training steps and a `provenance.jsonl`
+  sidecar. Eval records never go into train files.
+- Generated graders embed a copy of the scoring core built from
+  `regllm.graders` at export time; parity tests check each against `grade`.
+- Deterministic DPO pairs from Yes/No compliance checks (the rejected answer
+  is the reference with its verdict reversed).
+- `regllm eval PREDICTIONS --records RECORDS` scores a model's answers per task.
+- `docs/integrations.md`: per-service status, commands and grader contracts,
+  including services whose vendors have retired fine-tuning.
+- Source adapters for four jurisdictions, documented in `docs/sources.md`:
+  `ecfr` (US eCFR API, gzip-aware, point-in-time dates), `eurlex` (EU acts by
+  CELEX via CELLAR, split into articles and paragraphs, with DORA, MiFID II,
+  MiFIR and AI Act shortcuts), `uk-legislation` (legislation.gov.uk
+  `data.xml`, 5 second crawl delay), `sg-statutes` (Singapore Statutes Online,
+  fetched only between 03:00 and 07:00 Singapore Time, or a saved copy), and
+  `fca` and `mas`, which read user-supplied files only and never use the
+  network. Each provision carries the source's attribution string.
+- A standard-library HTTP client with an injectable fetcher, request spacing,
+  backoff on 429/503 honouring `Retry-After`, and gzip decoding.
+- `regllm fetch --source NAME ...` and the same source flags on
+  `regllm build`; FCA and MAS output prints a redistribution warning.
+- Offline test fixtures for eCFR, CELLAR, legislation.gov.uk and SSO; the test
+  suite blocks network access.
+- A redistribution `position` on every provision (`ships`, `fetch-for-user`,
+  `user-files`, as in `docs/legal-positions.md`), set by each adapter and
+  carried to records as `metadata.position`. `regllm stats` counts records by
+  position, and `regllm build` / `regllm export` warn once when any record is
+  not `ships`.
+- Network sources honour `HTTPS_PROXY` / `HTTP_PROXY` / `NO_PROXY` and
+  `SSL_CERT_FILE` / `SSL_CERT_DIR` (or `REQUESTS_CA_BUNDLE`).
+- `--offline` (or `REGLLM_OFFLINE=1`) refuses all network access; `--path`
+  reads saved eCFR XML, CELLAR XHTML and legislation.gov.uk `data.xml` files so
+  air-gapped installations can run every source from local files.
+
+- Source adapters for India, Brazil, Japan, the UAE and Saudi Arabia, with
+  the positions in `docs/legal-positions.md`: `india-code` (fetch-for-user,
+  DSpace discovery API, one request every 2 seconds); `sebi`, `rbi`, `ifsca`
+  (your files only); `br-planalto` and `br-bcb` (ships; Planalto pages and the
+  Banco Central `exibenormativo` JSON API, one provision per artigo with its
+  §, incisos and alíneas, struck-out wording and editorial notes removed);
+  `br-cvm` (ships, from your text files); `jp-egov` (ships; e-Gov law API v2,
+  one provision per 条 with its 項, cited like 金融商品取引法第二十四条);
+  `jp-fsa` (ships, your files) and `jp-jlt` (your files, labelled unofficial
+  translation); `uae-federal` and `ksa-boe` (your files, with
+  `--law-text-ships` to mark the law's own words `ships` and strip portal
+  headings and notes); `cbuae`, `dfsa`, `difc`, `adgm`, `sama` (your files
+  only); `uae-cma`, `vara` and `ksa-cma` (fetch-for-user HTML pages, host and
+  robots.txt checks, PDFs refused with conversion instructions).
+- Optional `language` (ISO 639-1) and `translation` fields on provisions,
+  validated by the schema and carried into record metadata. Arabic is
+  recorded as authoritative for UAE and Saudi sources and English versions as
+  translations; English is authoritative for the DIFC, ADGM and DFSA.
+- `--language` and `--law-text-ships` options on `regllm fetch` and
+  `regllm build`.
+- `docs/sources.md`: sections for each new jurisdiction, PDF conversion, a
+  "Languages" section and a "Middle East" section with guidance for Gulf
+  firms.
+
+### Changed
+
+- Text is normalised to Unicode NFC when read, and provenance hashes ignore
+  the normalisation form.
+- Sentence splitting handles Arabic (؟) and Japanese (。) punctuation and
+  sentences that start with a non-ASCII capital or an uncased letter.
+  `word_tokens` tokenises any script (each kana or kanji is a token), and the
+  grounding score counts Japanese tokens.
+- The definition and obligation patterns are English only: for provisions
+  whose `language` is not English the definition and compliance-check
+  templates are skipped instead of producing junk.
+- The example corpus is now text fetched from the eCFR API with its
+  attribution and retrieval date (same sections and citations).
+- Definition detection recognises terms in typographic quotes (“term”,
+  ‘term’), as written in eCFR and EUR-Lex text.
+- `regllm/environments.py`: shared helpers for RL environments (split loading,
+  rows that carry citations and the full record, reply extraction, reward
+  metrics from `grade`).
+- Community RL environment integrations under `integrations/`, each
+  installable from a GitHub subdirectory and rewarded by `regllm.graders.grade`:
+  a verifiers environment (`regllm-env`); Tinker SFT and rubric-RL data, a
+  native cookbook `Env` and an RL training entry point; a NeMo Gym
+  `verifiers_agent` config and a resources-server draft that embeds the
+  generated scoring core; an AWS Nova Forge custom-environment bundler; an
+  OpenPipe ART rollout; and an Eval Protocol evaluator.
+- `tests/test_environments_smoke.py`: credential-free smoke tests that score
+  the example corpus with fake policies through every integration.
+- `docs/environments.md`: per-platform commands, status and the upstream code
+  each integration was tested against.
+- CI runs the integrations' pure-Python tests.
+
+### Removed
+
+- Web dashboard, REST API, Hugging Face hub sync and registry export,
+  knowledge-base search (FAISS, BM25, graph), duplicate and placeholder
+  modules, the FCA PDF downloader and the old documentation trees.

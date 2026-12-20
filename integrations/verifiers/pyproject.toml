@@ -1,0 +1,36 @@
+[project]
+name = "regllm-env"
+version = "0.1.0"
+description = "Community verifiers environment for regllm records: rewards from regllm's deterministic graders."
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.10"
+authors = [{ name = "Esploro Group" }]
+# `verifiers` itself is supplied by the host (prime-rl, tinker-cookbook's
+# verifiers_rl recipe, NeMo Gym's verifiers_agent or the Nova Forge starter
+# kit), each of which pins its own version, so it is not listed here.
+dependencies = [
+    "regllm @ git+https://github.com/esploro-group/regllm",
+    "datasets>=2.0",
+]
+
+[project.optional-dependencies]
+verifiers = ["verifiers>=0.1.9"]
+
+[project.urls]
+Repository = "https://github.com/esploro-group/regllm"
+
+[build-system]
+requires = ["hatchling>=1.26"]
+build-backend = "hatchling.build"
+
+[tool.hatch.metadata]
+allow-direct-references = true
+
+[tool.hatch.build.targets.wheel]
+packages = ["regllm_env"]
+
+# Inside a checkout of this repository, uv installs regllm from the checkout
+# itself; pip (which ignores this table) uses the git URL above.
+[tool.uv.sources]
+regllm = { path = "../..", editable = true }

@@ -1,0 +1,500 @@
+"""Command-line interface: ``regllm fetch | build | validate | stats | export | eval``."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from collections import Counter
+from collections.abc import Sequence
+from pathlib import Path
+
+from regllm import __version__
+from regllm.checks import run_checks
+from regllm.errors import EmptyOutputError, RegllmError
+from regllm.evaluate import evaluate
+from regllm.export import ALIASES, TARGETS, export
+from regllm.generate.templates import ALL_TEMPLATES, TemplateConfig
+from regllm.pipeline import RECORDS_FILE, BuildConfig, build
+from regllm.schema import (
+    POSITION_WARNING,
+    Record,
+    iter_jsonl,
+    read_provisions,
+    read_records,
+    record_position,
+    write_jsonl,
+)
+from regllm.sources.base import SourceAdapter
+from regllm.sources.http import offline_from_env
+from regllm.sources.local import LocalTextAdapter
+from regllm.sources.registry import SOURCES, SourceOptions, create_adapter
+
+SOURCE_HELP = """\
+sources (--source NAME), with their redistribution position (docs/legal-positions.md):
+  ecfr            ships. US eCFR, public domain.
+                  --select title=17,part=240[,section=240.10b-5] (repeatable);
+                  optional --date YYYY-MM-DD (default: the title's up-to-date date).
+  eurlex          ships. EU acts via CELLAR, reuse under Decision 2011/833/EU.
+                  --celex 32022R2554 or a shortcut (DORA, MIFID2, MIFIR, AIACT),
+                  repeatable; optional --articles 5,6.
+  uk-legislation  ships. legislation.gov.uk, OGL v3.0. --url URL (repeatable);
+                  waits --crawl-delay seconds between requests (default 5).
+  sg-statutes     ships. Singapore Statutes Online. --act SFA2001; fetches only
+                  between 03:00 and 07:00 Singapore Time, or reads --path FILE.
+  fca             user-files. FCA Handbook, never fetched. --path FILE_OR_DIR of
+                  .txt/.md/.html that you obtained yourself.
+  mas             user-files. MAS notices/guidelines, never fetched. --path
+                  FILE_OR_DIR; optional --instrument "MAS Notice 626".
+ India
+  india-code      fetch-for-user. Sections of a central Act from India Code.
+                  --act "The Securities and Exchange Board of India Act, 1992"
+                  (or its id AC_CEN_...); one request every 2 seconds.
+  sebi, rbi,      user-files, never fetched. --path FILE_OR_DIR of .txt/.md/.html;
+  ifsca           optional --instrument and --url (the page you copied from).
+ Brazil (all ships: official acts are not protected, Lei 9.610/1998 art. 8, IV)
+  br-planalto     laws and decrees. --url https://www.planalto.gov.br/... page.
+  br-bcb          Banco Central normativos. --act "Resolução BCB 1" (';' for several).
+  br-cvm          CVM resolutions from --path .txt/.html you saved (convert PDFs).
+ Japan
+  jp-egov         ships. e-Gov law API, Japanese text, one provision per article.
+                  --act FIEA | BANKING | PSA | INSURANCE | APTCP | law id | exact
+                  title (金融商品取引法); optional --articles 24,27-2.
+  jp-fsa          ships. FSA notices/guidelines from --path files you saved.
+  jp-jlt          user-files. Japanese Law Translation (unofficial) from --path.
+ United Arab Emirates (Arabic prevails; English recorded as a translation)
+  uae-federal     user-files; federal laws from --path. --law-text-ships marks the
+                  law's own words 'ships' and strips portal headings and notes
+                  (Federal Decree-Law No. 38 of 2021, Art. 3(2)).
+  cbuae, dfsa,    user-files, never fetched. --path FILE_OR_DIR.
+  difc, adgm
+  uae-cma         fetch-for-user. uaecma.gov.ae (formerly SCA) HTML pages, --url.
+  vara            fetch-for-user. rulebooks.vara.ae pages, --url (one per section).
+ Saudi Arabia (Arabic governs; English recorded as a translation)
+  ksa-boe         user-files; laws from --path. --law-text-ships as for uae-federal
+                  (Copyright Law, Royal Decree M/41, Art. 4).
+  sama            user-files, never fetched. --path FILE_OR_DIR.
+  ksa-cma         fetch-for-user. cma.gov.sa HTML pages, --url; convert PDFs to
+                  text yourself and pass them with --path.
+  --language ar|en|pt|ja sets the language of user files when the script alone
+  does not tell (Arabic and Japanese are detected).
+
+Records built from a source that is not 'ships' are for use inside your firm
+only; build and export print a warning, and 'regllm stats' counts them.
+
+local files and air-gapped use:
+  --path also reads files saved earlier for ecfr (eCFR full-text .xml, needs
+  --date), eurlex (CELLAR .xhtml; one file with one --celex, or a directory of
+  files named <CELEX>.xhtml), uk-legislation (data.xml files), india-code,
+  jp-egov and br-bcb (saved JSON responses), br-planalto, uae-cma, vara and
+  ksa-cma (saved pages).
+  --offline (or REGLLM_OFFLINE=1) refuses all network access.
+network settings: HTTPS_PROXY / HTTP_PROXY / NO_PROXY and SSL_CERT_FILE /
+  SSL_CERT_DIR (or REQUESTS_CA_BUNDLE) are honoured.
+
+examples:
+  regllm fetch --source ecfr --select title=17,part=240,section=240.10b-5 -o corpus/
+  regllm fetch --source eurlex --celex DORA --articles 5,6 -o corpus/
+  regllm fetch --source uk-legislation \\
+      --url https://www.legislation.gov.uk/ukpga/2000/8/section/19 -o corpus/
+  regllm build --offline --source fca --path my-handbook-export/ -o out/
+  regllm fetch --source jp-egov --act FIEA --articles 24 -o corpus/
+  regllm fetch --source br-bcb --act "Resolução BCB 1" -o corpus/
+  regllm build --source uae-federal --path aml-law/ --law-text-ships -o out/
+"""
+
+
+def _add_source_args(p: argparse.ArgumentParser, required: bool) -> None:
+    g = p.add_argument_group("source selection (see 'sources' below)")
+    g.add_argument(
+        "--source",
+        choices=list(SOURCES),
+        required=required,
+        help="named source adapter",
+    )
+    g.add_argument(
+        "--select",
+        action="append",
+        default=[],
+        metavar="SPEC",
+        help="ecfr: title=N,part=P[,section=S][,regulator=NAME] (repeatable)",
+    )
+    g.add_argument("--date", default=None, help="ecfr: point-in-time date YYYY-MM-DD")
+    g.add_argument(
+        "--celex",
+        action="append",
+        default=[],
+        help="eurlex: CELEX number or shortcut DORA/MIFID2/MIFIR/AIACT (repeatable)",
+    )
+    g.add_argument(
+        "--articles", default="", help="eurlex, jp-egov: comma-separated article numbers to keep"
+    )
+    g.add_argument(
+        "--url",
+        action="append",
+        default=[],
+        help="uk-legislation, br-planalto, uae-cma, vara, ksa-cma: page URL (repeatable); "
+        "file sources: the page your copy came from",
+    )
+    g.add_argument(
+        "--crawl-delay",
+        type=float,
+        default=5.0,
+        help="uk-legislation: seconds between requests (default 5; floor 0.2)",
+    )
+    g.add_argument(
+        "--path",
+        default=None,
+        help="local file or directory: required for file-only sources; saved copies for the others",
+    )
+    g.add_argument(
+        "--act",
+        default=None,
+        help="sg-statutes: SSO act code (SFA2001); india-code: Act name or id; jp-egov: law "
+        "id, title or shortcut; br-bcb: 'Resolução BCB 1'",
+    )
+    g.add_argument(
+        "--instrument",
+        default=None,
+        help="name of the instrument in your files (optional; detected when possible); "
+        "sg-statutes: act title",
+    )
+    g.add_argument(
+        "--language",
+        default=None,
+        metavar="CODE",
+        help="ISO 639-1 language of the text (ar, en, pt, ja); detected from the script "
+        "when not given",
+    )
+    g.add_argument(
+        "--law-text-ships",
+        action="store_true",
+        help="uae-federal, ksa-boe: mark the law's own words 'ships' and strip the "
+        "portal's headings and notes (see docs/legal-positions.md)",
+    )
+    g.add_argument(
+        "--user-agent",
+        default=None,
+        help="HTTP User-Agent for network sources (default identifies regllm)",
+    )
+    g.add_argument(
+        "--offline",
+        action="store_true",
+        default=offline_from_env(),
+        help="never use the network; read only local files (--path). Also set by REGLLM_OFFLINE=1",
+    )
+
+
+def _source_adapter(args: argparse.Namespace) -> SourceAdapter | None:
+    if not args.source:
+        return None
+    options = SourceOptions(
+        select=args.select,
+        date=args.date,
+        celex=args.celex,
+        articles=[a for a in args.articles.split(",") if a.strip()],
+        url=args.url,
+        crawl_delay=args.crawl_delay,
+        path=args.path,
+        act=args.act,
+        instrument=args.instrument,
+        user_agent=args.user_agent,
+        offline=args.offline,
+        language=args.language,
+        law_text_ships=args.law_text_ships,
+    )
+    return create_adapter(args.source, options)
+
+
+def _warn_position(records: list[Record], action: str) -> None:
+    """One warning when any record is not from a ``ships`` source."""
+    restricted = Counter(p for p in map(record_position, records) if p != "ships")
+    if restricted:
+        detail = ", ".join(f"{n} {p}" for p, n in sorted(restricted.items()))
+        print(
+            f"regllm: warning: {action} {sum(restricted.values())} of {len(records)} records "
+            f"from sources that are not 'ships' ({detail}): {POSITION_WARNING}",
+            file=sys.stderr,
+        )
+
+
+def _parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="regllm",
+        description="Turn regulation into source-traceable training and evaluation records.",
+    )
+    parser.add_argument("--version", action="version", version=f"regllm {__version__}")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    f = sub.add_parser(
+        "fetch",
+        help="fetch provisions from a named source into a JSONL file",
+        description="Fetch provisions from a named source and write <out>/<source>.jsonl, "
+        "which 'regllm build <out>' can read.",
+        epilog=SOURCE_HELP,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    _add_source_args(f, required=True)
+    f.add_argument("-o", "--out", type=Path, required=True, help="output directory")
+
+    b = sub.add_parser(
+        "build",
+        help="read provisions from directories and/or a named source and write records",
+        epilog=SOURCE_HELP,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    b.add_argument(
+        "sources", nargs="*", type=Path, help="directories of provision files (optional)"
+    )
+    _add_source_args(b, required=False)
+    b.add_argument(
+        "-o",
+        "--out",
+        type=Path,
+        required=True,
+        help="output directory (records.jsonl, provisions.jsonl, rejected.jsonl)",
+    )
+    b.add_argument(
+        "--templates",
+        default=",".join(ALL_TEMPLATES),
+        help=f"comma-separated templates (default: {','.join(ALL_TEMPLATES)})",
+    )
+    b.add_argument(
+        "--closed-book", action="store_true", help="leave the provision text out of prompts"
+    )
+    b.add_argument(
+        "--eval-fraction",
+        type=float,
+        default=0.2,
+        help="share of provisions held out as eval (default: 0.2)",
+    )
+    b.add_argument(
+        "--max-items",
+        type=int,
+        default=3,
+        help="max definition / compliance-check items per provision (default: 3)",
+    )
+    b.add_argument(
+        "--llm-model",
+        default=None,
+        help="optional litellm model name for scenario enrichment (off by default; "
+        "needs the 'llm' extra and may call a paid API)",
+    )
+
+    v = sub.add_parser("validate", help="run schema and heuristic checks on a records file")
+    v.add_argument("records", type=Path, help="records JSONL file or build output directory")
+    v.add_argument(
+        "--provisions",
+        type=Path,
+        default=None,
+        help="provisions JSONL to verify citations and provenance against "
+        "(default: provisions.jsonl next to the records file, if present)",
+    )
+
+    s = sub.add_parser("stats", help="summarise a records file")
+    s.add_argument("records", type=Path, help="records JSONL file or build output directory")
+    s.add_argument("--json", action="store_true", help="print machine-readable JSON")
+
+    targets = sorted([*TARGETS, *ALIASES])
+    e = sub.add_parser(
+        "export",
+        help="write records in the format of a fine-tuning service",
+        description="Targets: "
+        + "; ".join(f"{t.name}: {t.summary}" for t in TARGETS.values())
+        + ". See docs/integrations.md.",
+    )
+    e.add_argument("records", type=Path, help="records JSONL file or build output directory")
+    e.add_argument("--to", required=True, choices=targets, metavar="TARGET", help="export target")
+    e.add_argument("-o", "--out", type=Path, required=True, help="output directory")
+    e.add_argument(
+        "--split",
+        choices=("train", "eval", "all"),
+        default="all",
+        help="which split(s) to write; eval records never go into train files (default: all)",
+    )
+    e.add_argument(
+        "--ignore-limits",
+        action="store_true",
+        help="write files even when the service's documented record limits are not met",
+    )
+
+    ev = sub.add_parser("eval", help="score a model's answers against the records")
+    ev.add_argument(
+        "predictions",
+        type=Path,
+        help='JSONL of {"id": <record id>, "answer": "..."} rows',
+    )
+    ev.add_argument("--records", type=Path, required=True, help="records JSONL or build directory")
+    ev.add_argument("--json", action="store_true", help="print machine-readable JSON")
+    return parser
+
+
+def _records_path(path: Path) -> Path:
+    return path / RECORDS_FILE if path.is_dir() else path
+
+
+def _cmd_build(args: argparse.Namespace) -> int:
+    templates = tuple(t.strip() for t in args.templates.split(",") if t.strip())
+    config = BuildConfig(
+        templates=TemplateConfig(
+            templates=templates,
+            include_context=not args.closed_book,
+            max_items_per_template=args.max_items,
+        ),
+        eval_fraction=args.eval_fraction,
+        llm_model=args.llm_model,
+    )
+    adapters: list[SourceAdapter] = [LocalTextAdapter(src) for src in args.sources]
+    named = _source_adapter(args)
+    if named is not None:
+        adapters.append(named)
+    if not adapters:
+        raise RegllmError("give at least one source directory or --source NAME")
+    result = build(adapters, config, out_dir=args.out)
+    _warn_position(result.records, "built")
+    splits = Counter(r.split for r in result.records)
+    print(f"provisions: {len(result.provisions)}")
+    print(
+        f"records:    {len(result.records)} kept, {len(result.report.failed)} rejected "
+        f"(train {splits.get('train', 0)}, eval {splits.get('eval', 0)})"
+    )
+    print(f"written to: {result.out_dir}")
+    return 0
+
+
+def _cmd_fetch(args: argparse.Namespace) -> int:
+    adapter = _source_adapter(args)
+    assert adapter is not None
+    warning = getattr(adapter, "redistribution_warning", None)
+    if warning:
+        print(f"regllm: warning: {warning}", file=sys.stderr)
+    provisions = list(adapter.provisions())
+    if not provisions:
+        raise EmptyOutputError(f"source {args.source!r} returned no provisions")
+    path = args.out / f"{args.source}.jsonl"
+    write_jsonl(path, provisions)
+    print(f"provisions: {len(provisions)}")
+    print(f"written to: {path}")
+    return 0
+
+
+def _cmd_validate(args: argparse.Namespace) -> int:
+    path = _records_path(args.records)
+    if not path.is_file():
+        raise RegllmError(f"records file not found: {path}")
+    records = read_records(path)
+    if not records:
+        raise EmptyOutputError(f"{path} contains no records")
+    prov_path = args.provisions or path.parent / "provisions.jsonl"
+    provisions = read_provisions(prov_path) if prov_path.is_file() else []
+    if args.provisions and not provisions:
+        raise RegllmError(f"no provisions read from {args.provisions}")
+    report = run_checks(records, provisions)
+    for record, fails in report.failed:
+        for f in fails:
+            print(f"FAIL {record.id} [{f.check}] {f.detail}", file=sys.stderr)
+    checked = "with provisions" if provisions else "without provisions (citations unverified)"
+    print(f"{len(report.passed)}/{report.total} records passed heuristic checks, {checked}")
+    return 1 if report.failed else 0
+
+
+def _cmd_stats(args: argparse.Namespace) -> int:
+    path = _records_path(args.records)
+    if not path.is_file():
+        raise RegllmError(f"records file not found: {path}")
+    records = read_records(path)
+    if not records:
+        raise EmptyOutputError(f"{path} contains no records")
+    stats = {
+        "records": len(records),
+        "provisions_cited": len({c for r in records for c in r.citations}),
+        "by_task": dict(Counter(r.task for r in records).most_common()),
+        "by_split": dict(Counter(r.split for r in records).most_common()),
+        "by_generator": dict(Counter(r.generator for r in records).most_common()),
+        "by_jurisdiction": dict(
+            Counter(r.metadata.get("jurisdiction", "unknown") for r in records).most_common()
+        ),
+        "by_position": {
+            p: n for p, n in Counter(record_position(r) for r in records).most_common()
+        },
+    }
+    if args.json:
+        print(json.dumps(stats, indent=2))
+    else:
+        for key, value in stats.items():
+            if isinstance(value, dict):
+                print(f"{key}: " + ", ".join(f"{k}={v}" for k, v in value.items()))
+            else:
+                print(f"{key}: {value}")
+    return 0
+
+
+def _load_records(path: Path) -> list[Record]:
+    path = _records_path(path)
+    if not path.is_file():
+        raise RegllmError(f"records file not found: {path}")
+    records = read_records(path)
+    if not records:
+        raise EmptyOutputError(f"{path} contains no records")
+    return records
+
+
+def _cmd_export(args: argparse.Namespace) -> int:
+    records = _load_records(args.records)
+    _warn_position(
+        [r for r in records if args.split == "all" or r.split == args.split], "exporting"
+    )
+    ctx = export(records, args.to, args.out, split=args.split, ignore_limits=args.ignore_limits)
+    print(f"target:     {args.to}")
+    print(f"written to: {ctx.out_dir}")
+    for path in ctx.written:
+        print(f"  {path.relative_to(ctx.out_dir)}")
+    print(f"next steps: {ctx.out_dir / 'README.md'}")
+    return 0
+
+
+def _cmd_eval(args: argparse.Namespace) -> int:
+    records = _load_records(args.records)
+    if not args.predictions.is_file():
+        raise RegllmError(f"predictions file not found: {args.predictions}")
+    report = evaluate(records, iter_jsonl(args.predictions))
+    if args.json:
+        print(json.dumps(report.to_dict(), indent=2))
+        return 0
+
+    def fmt(v):
+        return "-" if v is None else f"{v:.3f}"
+
+    print(f"{'task':<18} {'n':>4} {'score':>7} {'citation':>9} {'grounding':>10} {'verdict':>8}")
+    rows = [*report.by_task.items(), ("all", report.overall)]
+    for task, m in rows:
+        print(
+            f"{task:<18} {m['n']:>4} {fmt(m['score']):>7} {fmt(m['citation']):>9} "
+            f"{fmt(m['grounding']):>10} {fmt(m['verdict']):>8}"
+        )
+    if report.missing:
+        print(f"note: {report.missing} records in the scored split(s) have no prediction")
+    return 0
+
+
+COMMANDS = {
+    "fetch": _cmd_fetch,
+    "build": _cmd_build,
+    "validate": _cmd_validate,
+    "stats": _cmd_stats,
+    "export": _cmd_export,
+    "eval": _cmd_eval,
+}
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = _parser().parse_args(argv)
+    try:
+        return COMMANDS[args.command](args)
+    except (RegllmError, ValueError) as exc:
+        print(f"regllm: error: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":  # pragma: no cover
+    sys.exit(main())

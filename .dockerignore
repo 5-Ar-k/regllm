@@ -1,0 +1,11 @@
+# Only pyproject.toml, uv.lock, README.md, LICENSE, regllm/ and examples/ are
+# needed to build the image. Keep everything else out of the build context.
+*
+!pyproject.toml
+!uv.lock
+!README.md
+!LICENSE
+!regllm/
+!examples/
+**/__pycache__
+**/*.py[cod]

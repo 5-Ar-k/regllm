@@ -1,0 +1,72 @@
+import json
+
+import pytest
+
+from regllm.cli import main
+from regllm.errors import RegllmError
+from regllm.evaluate import evaluate
+from regllm.graders import grade
+from regllm.schema import read_records
+
+
+@pytest.fixture
+def built(examples_dir, tmp_path):
+    out = tmp_path / "build"
+    assert main(["build", str(examples_dir), "-o", str(out)]) == 0
+    return out
+
+
+def test_evaluate_matches_grader(built):
+    records = read_records(built / "records.jsonl")
+    evals = [r for r in records if r.split == "eval"]
+    preds = [{"id": r.id, "answer": r.reference} for r in evals]
+    report = evaluate(records, preds)
+    assert report.scored == len(evals) and report.missing == 0
+    assert report.overall["score"] == round(
+        sum(grade(r, r.reference).score for r in evals) / len(evals), 4
+    )
+    assert set(report.by_task) == {r.task for r in evals}
+    assert report.by_task["qa"]["verdict"] is None
+    assert report.by_task["compliance_check"]["verdict"] == 1.0
+
+
+def test_evaluate_rejects_bad_predictions(built):
+    records = read_records(built / "records.jsonl")
+    with pytest.raises(RegllmError, match="not in the records"):
+        evaluate(records, [{"id": "nope", "answer": "x"}])
+    with pytest.raises(RegllmError, match="no answer field"):
+        evaluate(records, [{"id": records[0].id}])
+    with pytest.raises(RegllmError, match="duplicate"):
+        evaluate(records, [{"id": records[0].id, "answer": "a"}] * 2)
+    with pytest.raises(RegllmError, match="no predictions"):
+        evaluate(records, [])
+
+
+def test_cli_export_then_eval(built, tmp_path, capsys):
+    out = tmp_path / "trl"
+    assert main(["export", str(built), "--to", "trl-grpo", "-o", str(out)]) == 0
+    assert "reward.py" in capsys.readouterr().out
+    records = read_records(built / "records.jsonl")
+    evals = [r for r in records if r.split == "eval"]
+    preds = tmp_path / "preds.jsonl"
+    preds.write_text(
+        "\n".join(json.dumps({"id": r.id, "output": r.reference}) for r in evals[:-1]) + "\n"
+    )
+    assert main(["eval", str(preds), "--records", str(built)]) == 0
+    text = capsys.readouterr().out
+    assert "score" in text and "all" in text and "1 records" in text
+    assert main(["eval", str(preds), "--records", str(built), "--json"]) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert data["scored"] == len(evals) - 1 and data["missing"] == 1
+
+
+def test_cli_export_errors(built, tmp_path, capsys):
+    rc = main(["export", str(built), "--to", "bedrock-rft", "-o", str(tmp_path / "b")])
+    assert rc == 1
+    assert "--ignore-limits" in capsys.readouterr().err
+    rc = main(
+        ["export", str(built), "--to", "bedrock-rft", "-o", str(tmp_path / "b"), "--ignore-limits"]
+    )
+    assert rc == 0
+    with pytest.raises(SystemExit):
+        main(["export", str(built), "--to", "cohere", "-o", str(tmp_path / "c")])

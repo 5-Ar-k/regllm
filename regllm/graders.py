@@ -1,0 +1,99 @@
+"""Deterministic graders: score a model's answer against a regllm record.
+
+These are the shared reward functions behind every training integration. The
+RL environments, the OpenAI/Azure Python grader, the Bedrock grader Lambda and
+the evaluation command all call :func:`grade`, so a score means the same thing
+on every platform.
+
+All scores are in ``[0, 1]``. No network calls and no LLM: the same answer and
+record always give the same score. LLM-judged (rubric) grading is layered on
+top by the integrations that support it.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import asdict, dataclass
+
+from regllm.schema import Record
+from regllm.text import word_tokens
+
+#: Weights of the components in :attr:`Grade.score`. They sum to 1.
+WEIGHTS = {"verdict": 0.4, "citation": 0.3, "grounding": 0.3}
+
+_YES_NO = re.compile(r"^\W*(yes|no)\b", re.IGNORECASE)
+
+
+@dataclass(frozen=True)
+class Grade:
+    """The score of one answer and the components it is built from."""
+
+    score: float
+    citation: float
+    grounding: float
+    verdict: float | None
+
+    def to_dict(self) -> dict[str, float | None]:
+        return asdict(self)
+
+
+def _norm_citation(citation: str) -> str:
+    return re.sub(r"\s+", " ", citation).strip().lower()
+
+
+def citation_score(record: Record, answer: str) -> float:
+    """Fraction of the record's citations that the answer names."""
+    if not record.citations:
+        return 0.0
+    text = _norm_citation(answer)
+    hits = sum(1 for c in record.citations if _norm_citation(c) in text)
+    return hits / len(record.citations)
+
+
+def grounding_score(record: Record, answer: str) -> float:
+    """Recall of the reference's content words in the answer (0 to 1)."""
+    # Content words: longer than three characters, or a kana/kanji token
+    # (word_tokens splits Japanese into single characters).
+    ref = {t for t in word_tokens(record.reference) if len(t) > 3 or t >= "\u3040"}
+    if not ref:
+        return 0.0
+    got = {t for t in word_tokens(answer) if len(t) > 3 or t >= "\u3040"}
+    return len(ref & got) / len(ref)
+
+
+def verdict_score(record: Record, answer: str) -> float | None:
+    """For Yes/No compliance checks, 1 if the answer opens with the right verdict.
+
+    Returns ``None`` for tasks without a Yes/No verdict.
+    """
+    expected = _YES_NO.match(record.reference)
+    if record.task != "compliance_check" or not expected:
+        return None
+    given = _YES_NO.match(answer)
+    if not given:
+        return 0.0
+    return 1.0 if given.group(1).lower() == expected.group(1).lower() else 0.0
+
+
+def grade(record: Record, answer: str) -> Grade:
+    """Score ``answer`` against ``record``.
+
+    For compliance checks the verdict carries most of the weight. A wrong
+    verdict caps the score at the citation and grounding share, and an answer
+    that names no citation loses the citation share. For other tasks the
+    verdict weight is spread over citation and grounding.
+    """
+    answer = answer or ""
+    citation = citation_score(record, answer)
+    grounding = grounding_score(record, answer)
+    verdict = verdict_score(record, answer)
+    if verdict is None:
+        total = WEIGHTS["citation"] + WEIGHTS["grounding"]
+        score = (WEIGHTS["citation"] * citation + WEIGHTS["grounding"] * grounding) / total
+    else:
+        score = (
+            WEIGHTS["verdict"] * verdict
+            + WEIGHTS["citation"] * citation
+            + WEIGHTS["grounding"] * grounding
+        )
+    return Grade(round(score, 6), round(citation, 6), round(grounding, 6), verdict)
