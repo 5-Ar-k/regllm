@@ -139,3 +139,8 @@ All notable changes to this project are recorded here.
 - Web dashboard, REST API, Hugging Face hub sync and registry export,
   knowledge-base search (FAISS, BM25, graph), duplicate and placeholder
   modules, the FCA PDF downloader and the old documentation trees.
+
+### Fixed
+
+- Local sources skip files inside hidden folders (such as
+  `.ipynb_checkpoints`) and README files in any letter case (#9).
