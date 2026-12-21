@@ -58,6 +58,42 @@ def test_evaluate_accepts_single_chat_message_dict(built):
     assert chat.overall["score"] == plain.overall["score"]
 
 
+def overall_for_answer(built, make_answer):
+    """Overall scores when one qa record is answered with ``make_answer(record)``."""
+    records = read_records(built / "records.jsonl")
+    record = next(r for r in records if r.split == "eval" and r.task == "qa")
+    return evaluate(records, [{"id": record.id, "answer": make_answer(record)}]).overall
+
+
+def test_evaluate_ignores_the_prompt_in_a_chat_answer(built):
+    chat = overall_for_answer(
+        built,
+        lambda r: [
+            {"role": "user", "content": r.prompt},
+            {"role": "assistant", "content": "I do not know."},
+        ],
+    )
+    assert chat == overall_for_answer(built, lambda r: "I do not know.")
+
+
+def test_evaluate_scores_the_last_of_two_assistant_turns(built):
+    chat = overall_for_answer(
+        built,
+        lambda r: [
+            {"role": "user", "content": r.prompt},
+            {"role": "assistant", "content": r.reference},
+            {"role": "user", "content": "Are you sure?"},
+            {"role": "assistant", "content": "I do not know."},
+        ],
+    )
+    assert chat == overall_for_answer(built, lambda r: "I do not know.")
+
+
+def test_evaluate_scores_a_chat_without_an_assistant_turn_as_empty(built):
+    chat = overall_for_answer(built, lambda r: [{"role": "user", "content": r.prompt}])
+    assert chat == overall_for_answer(built, lambda r: "")
+
+
 def test_evaluate_rejects_bad_predictions(built):
     records = read_records(built / "records.jsonl")
     with pytest.raises(RegllmError, match="not in the records"):
