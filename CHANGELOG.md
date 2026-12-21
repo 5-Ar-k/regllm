@@ -4,6 +4,10 @@ All notable changes to this project are recorded here.
 
 ## [Unreleased]
 
+### Fixed
+
+- Records whose metadata is not a JSON object are rejected by the schema instead of crashing stats and export (#5).
+
 ### Added
 - Tests for the min_length check and the LLM grounding threshold (#12).
 - Canonical schema (`regllm/schema.py`): `Provision` and `Record`, with
