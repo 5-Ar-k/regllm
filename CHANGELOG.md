@@ -5,7 +5,7 @@ All notable changes to this project are recorded here.
 ## [Unreleased]
 
 ### Added
-
+- Tests for the min_length check and the LLM grounding threshold (#12).
 - Canonical schema (`regllm/schema.py`): `Provision` and `Record`, with
   citations and per-citation provenance hashes on every record, plus JSONL
   read and write helpers.
