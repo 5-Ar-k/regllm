@@ -71,12 +71,29 @@ def test_record_requires_provenance_for_each_citation(provision):
         ("generator", "llm:"),
         ("difficulty", 9),
         ("reference", "  "),
+        ("citations", "17 CFR 240.10b-5"),
         ("messages", [{"role": "assistant", "content": "hi"}]),
     ],
 )
 def test_record_rejects_bad_fields(provision, field, value):
     with pytest.raises(SchemaError):
         make_record(provision, **{field: value}).validate()
+
+
+@pytest.mark.parametrize("content", [123, None])
+def test_record_rejects_non_string_content(provision, content):
+    with pytest.raises(SchemaError, match="message content must be a string"):
+        make_record(provision, messages=[{"role": "user", "content": content}]).validate()
+
+
+def test_record_rejects_non_string_role(provision):
+    with pytest.raises(SchemaError, match="message role must be a string"):
+        make_record(provision, messages=[{"role": ["user"], "content": "Hi"}]).validate()
+
+
+def test_record_rejects_string_citation_even_when_it_matches_provenance(provision):
+    with pytest.raises(SchemaError, match="citations must be a list of provision ids"):
+        make_record(provision, citations="X", provenance={"X": provision.content_hash}).validate()
 
 
 def test_llm_generator_name_accepted(provision):

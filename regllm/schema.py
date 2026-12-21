@@ -202,12 +202,18 @@ class Record:
         for msg in self.messages:
             if not isinstance(msg, dict) or set(msg) != {"role", "content"}:
                 raise SchemaError(f"{where}: each message needs exactly 'role' and 'content'")
-            if msg["role"] not in MESSAGE_ROLES or not str(msg["content"]).strip():
+            if not isinstance(msg["role"], str):
+                raise SchemaError(f"{where}: message role must be a string")
+            if not isinstance(msg["content"], str):
+                raise SchemaError(f"{where}: message content must be a string")
+            if msg["role"] not in MESSAGE_ROLES or not msg["content"].strip():
                 raise SchemaError(f"{where}: invalid message {msg!r}")
         if self.messages[-1]["role"] != "user":
             raise SchemaError(f"{where}: the last prompt message must be from the user")
         if not isinstance(self.reference, str) or not self.reference.strip():
             raise SchemaError(f"{where}: reference answer must be non-empty")
+        if not isinstance(self.citations, list):
+            raise SchemaError(f"{where}: citations must be a list of provision ids")
         if not self.citations or not all(isinstance(c, str) and c.strip() for c in self.citations):
             raise SchemaError(f"{where}: must cite at least one provision")
         if not isinstance(self.metadata, dict):
