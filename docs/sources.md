@@ -466,3 +466,61 @@ an `HttpClient` (`regllm/sources/http.py`) instead of opening connections
 yourself, so tests can pass a fake `fetch` and run offline; the test suite
 blocks sockets. Register it in `regllm/sources/registry.py` to make it
 available to `--source`.
+
+## Adding a source from your own package
+
+A source can also live in a separate package, for example for an internal
+document store. Describe it with a `SourceSpec`:
+
+```python
+# my_package/source.py
+from regllm.errors import SourceError
+from regllm.sources import LocalTextAdapter, SourceSpec
+
+
+def make_adapter(options, client, clock):
+    if not options.path:
+        raise SourceError("--source mybank needs --path")
+    return LocalTextAdapter(options.path)
+
+
+SOURCE = SourceSpec(
+    name="mybank",
+    summary="MyBank rulebook, local files",
+    network=False,
+    position="user-files",
+    factory=make_adapter,
+)
+```
+
+Then register it under the `regllm.sources` entry-point group in that
+package's `pyproject.toml`:
+
+```toml
+[project.entry-points."regllm.sources"]
+mybank = "my_package.source:SOURCE"
+```
+
+Once the package is installed next to regllm, `regllm build --source mybank
+--path rulebook/ -o out/` uses it, and `regllm build --help` lists it with its
+package name.
+
+- `factory` gets the same `SourceOptions` as the built-in sources, so a plug-in
+  uses the existing flags and cannot add its own.
+- Set `network=True` if the source fetches anything, and make every request
+  through the `client` argument. `--offline` depends on both.
+- `position` must be one of the three redistribution positions above. Set
+  `position` on each `Provision` too: that is the value copied to the records.
+- Built-in names always win. If two plug-ins use one name, the first package in
+  alphabetical order wins. Either way regllm prints a warning naming both
+  packages.
+- A plug-in that fails to load is skipped with a warning. It is an error only
+  when you select that source.
+
+Plug-ins are Python code that runs when you use `--source`, so install only
+packages you trust.
+
+A plug-in source is responsible for its own text: its `position` must match
+the rights you actually hold, and regllm's rule that it never fetches text
+from sources marked user-supplied in [legal-positions.md](legal-positions.md)
+applies to plug-ins too.
