@@ -6,6 +6,7 @@ All notable changes to this project are recorded here.
 
 ### Fixed
 
+- Sentence splitting no longer treats the end of words such as "parts." and "charts." as the abbreviation "arts.", so the next sentence is split off correctly (#102).
 - examples/try/README.md gives the right number of eval records, and a test keeps it in step (#26).
 - regllm export warns when the output folder still holds files from an earlier export, so a stale eval file is not uploaded by mistake (#18).
 - Missing-field errors for provision files and records list the field names instead of a Python message (#22).
