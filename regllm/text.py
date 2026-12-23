@@ -40,6 +40,13 @@ _ABBREVIATIONS = (
     "arts.",
     "Arts.",
 )
+# Only protect an abbreviation when it starts a word: otherwise "arts." would
+# also match the end of ordinary words such as "parts." and "charts.".
+_ABBREVIATION_RE = re.compile(
+    r"(?<!\w)(?:"
+    + "|".join(re.escape(abbr) for abbr in sorted(_ABBREVIATIONS, key=len, reverse=True))
+    + r")"
+)
 _PLACEHOLDER = "\u0000"
 # A full stop, question or exclamation mark (Latin or Arabic ؟) followed by
 # space; the split is kept only if the next sentence starts like one. Japanese
@@ -117,8 +124,9 @@ def split_sentences(text: str) -> list[str]:
     sentences: list[str] = []
     for para in split_paragraphs(text):
         protected = para
-        for abbr in _ABBREVIATIONS:
-            protected = protected.replace(abbr, abbr.replace(".", _PLACEHOLDER))
+        protected = _ABBREVIATION_RE.sub(
+            lambda match: match.group().replace(".", _PLACEHOLDER), protected
+        )
         start = 0
         parts = []
         for m in _SENTENCE_END.finditer(protected):

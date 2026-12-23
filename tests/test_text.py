@@ -10,6 +10,30 @@ def test_split_sentences_keeps_abbreviations():
     ]
 
 
+def test_split_sentences_keeps_abbreviations_only_at_word_start():
+    text = (
+        "The rule covers all parts. The firm must report it. "
+        "See the charts. The regulator will review them. "
+        "The Gov. office is closed. The firm must report it."
+    )
+    assert split_sentences(text) == [
+        "The rule covers all parts.",
+        "The firm must report it.",
+        "See the charts.",
+        "The regulator will review them.",
+        "The Gov. office is closed.",
+        "The firm must report it.",
+    ]
+    assert split_sentences("See Arts. 5 and 6. The firm must report it.") == [
+        "See Arts. 5 and 6.",
+        "The firm must report it.",
+    ]
+    assert split_sentences("Keep records, e.g. ledgers. The firm must report it.") == [
+        "Keep records, e.g. ledgers.",
+        "The firm must report it.",
+    ]
+
+
 def test_obligation_sentences():
     text = "This part applies to brokers. A broker shall file a report. Records are kept."
     assert obligation_sentences(text) == ["A broker shall file a report."]
